@@ -722,7 +722,8 @@ function buildAggregatedBlob(programSpec, pkgRootAbs) {
     ...segmentAis,
   ].filter(Boolean);
 
-  const generativeAis = allGenAiIds
+  // A program can reuse one model across roles and segments.
+  const generativeAis = [...new Set(allGenAiIds)]
     .map((gid) => pick(`generativeAi/${gid}`))
     .filter(Boolean);
 
