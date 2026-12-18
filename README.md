@@ -339,7 +339,16 @@ Radio Starlight’s catalog browser will list these items as "Featured" in the a
 ## Speech Services
 
 Place each exported TTS v1 definition in `TTSServices/Featured/<name>.zip`
-as a single root file named `entity.json`. Keep the provider's model and
+with `entity.json` at the archive root. To show a service icon, set the
+optional top-level `imageSource` to `{"kind":"remote","url":"https://example.org/icon.png"}`
+using an HTTPS URL without credentials, query or fragment. Alternatively,
+include a root `icon.png` (up to 512 KiB and 512 × 512 pixels) and use `{"kind":"local","url":"icon.png"}`.
+For a standalone JSON export, include the PNG as a base64 string in the
+top-level `iconData` field instead of a separate file.
+The generator publishes that PNG and sets the same remote URL in the
+published definition and listing digest. Configure an HTTPS `baseUrl` for this.
+
+Keep the provider's model and
 voice IDs, and use credential placeholders such as `<credentials:OpenAIApiKey>`.
 Review the full request for private values before publishing. Local service
 IDs and trust decisions belong on the importing device.

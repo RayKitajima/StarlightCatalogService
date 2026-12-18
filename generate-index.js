@@ -545,7 +545,7 @@ function processProgramPackageZip(sourceZipPath, parentTargetDir, rawRelativePat
  * The steps are similar to processProgramPackageZip but without building an aggregated blob.
  */
 function processEntityPackageZip(sourceZipPath, parentTargetDir, rawRelativePath) {
-  // TTS v1 is self-contained. Publish only the exported definition.
+  // Publish only the validated definition and its optional PNG.
   if (getTopLevelFolder(rawRelativePath).toLowerCase() === "ttsservices") {
     const zip = new AdmZip(sourceZipPath);
     const entry = zip.getEntry("entity.json");
@@ -559,17 +559,7 @@ function processEntityPackageZip(sourceZipPath, parentTargetDir, rawRelativePath
     } catch {
       throw new Error("Invalid TTS JSON");
     }
-    const digest = parseTTSServiceDigest(definition);
-    const slug = sanitizeForFilesystem(digest.name);
-    const dest = path.join(parentTargetDir, slug);
-    fs.mkdirSync(dest);
-    fs.writeFileSync(path.join(dest, "entity.json"), data);
-    return {
-      name: digest.name,
-      path: path.posix.join(path.posix.dirname(rawRelativePath), slug),
-      isDirectory: false,
-      digest,
-    };
+    return publishTTS(definition, parentTargetDir, rawRelativePath, { zip, data });
   }
 
   // ---------- 1) unzip -------------------------------------------------------
@@ -921,6 +911,9 @@ function processEntityFolder(folderSourcePath, parentTargetDir, rawRelativePath,
   const entityType = getTopLevelFolder(rawRelativePath);
 
   // Build a minimal digest from the entity
+  if (entityType.toLowerCase() === "ttsservices") {
+    return publishTTS(originalJson, parentTargetDir, rawRelativePath, { baseName: folderName });
+  }
   let digest = buildDigest(originalJson, entityType);
 
   // Use the folder name as a fallback if no name is in the JSON
@@ -986,6 +979,9 @@ function processEntityJson(sourcePath, parentTargetDir, rawRelativePath) {
 
   // Identify entity type from the top-level folder
   const entityType = getTopLevelFolder(rawRelativePath);
+  if (entityType.toLowerCase() === "ttsservices") {
+    return publishTTS(originalJson, parentTargetDir, rawRelativePath, { baseName: stripJsonExtension(path.basename(sourcePath)) });
+  }
   let digest = buildDigest(originalJson, entityType);
 
   // Fallback to the file's base name if we don't have a name in the JSON
@@ -1408,8 +1404,60 @@ function parseSoundSetDigest(m) {
   };
 }
 
+function publishTTS(definition, parentTargetDir, rawRelativePath, { zip, data, baseName }) {
+  const digest = parseTTSServiceDigest(definition);
+  const slug = sanitizeForFilesystem(baseName || digest.name);
+  const relativeDir = path.posix.join(sanitizeWholePath(path.posix.dirname(rawRelativePath)), slug);
+  let icon;
+  if (definition.imageSource?.kind === "local") {
+    const limit = 512 * 1024;
+    if (zip) {
+      const entry = zip.getEntry("icon.png");
+      if (!entry || entry.header.size > limit || definition.iconData !== undefined) {
+        throw new Error("Missing, oversized or ambiguous TTS icon.png");
+      }
+      icon = entry.getData();
+    } else {
+      const encoded = definition.iconData;
+      if (typeof encoded !== "string" || encoded.length > 4 * Math.ceil(limit / 3)) {
+        throw new Error("Missing or oversized TTS iconData");
+      }
+      icon = Buffer.from(encoded, "base64");
+      if (icon.toString("base64") !== encoded) throw new Error("Invalid TTS iconData");
+      delete definition.iconData;
+    }
+    const signature = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
+    if (icon.length > limit || icon.length < 33 || !icon.subarray(0, 16).equals(signature) ||
+        ![icon.readUInt32BE(16), icon.readUInt32BE(20)].every(n => n > 0 && n <= 512)) {
+      throw new Error("Invalid TTS icon.png");
+    }
+    const urlPath = relativeDir.split("/").map(encodeURIComponent).join("/");
+    const imageSource = { kind: "remote", url: `${BASE_URL}/${urlPath}/icon.png` };
+    validateTTSImageSource(imageSource);
+    definition.imageSource = digest.imageSource = imageSource;
+  }
+  const dest = path.join(parentTargetDir, slug);
+  fs.mkdirSync(dest);
+  if (icon) fs.writeFileSync(path.join(dest, "icon.png"), icon);
+  fs.writeFileSync(path.join(dest, "entity.json"), data && !icon ? data : JSON.stringify(definition, null, 2));
+  return { name: digest.name, path: relativeDir, isDirectory: false, digest };
+}
+
+function validateTTSImageSource(source) {
+  if (source && Object.keys(source).length === 2 && typeof source.url === "string") {
+    if (source.kind === "local" && source.url === "icon.png") return;
+    if (source.kind === "remote" && Buffer.byteLength(source.url) <= 4096 &&
+        /^https:\/\/[^/?#@]+(?:\/[^?#]*)?$/i.test(source.url) &&
+        !/[<>\s\\]|%3[ce]|%(?![a-f0-9]{2})/i.test(source.url) && URL.canParse(source.url)) {
+      const url = new URL(source.url);
+      if (url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash) return;
+    }
+  }
+  throw new Error("Invalid TTS imageSource");
+}
+
 // TTS exports have no persistent service ID. Name and description live outside spec.
-function parseTTSServiceDigest({ kind, version, name, description, spec, ...extra }) {
+function parseTTSServiceDigest({ kind, version, name, description, spec, imageSource, iconData, ...extra }) {
   if (kind !== "tts" || version !== 1 || Object.keys(extra).length ||
       typeof name !== "string" || !name.trim() || /[\\/]/.test(name) ||
       name === "." || name === ".." || typeof description !== "string" ||
@@ -1448,7 +1496,9 @@ function parseTTSServiceDigest({ kind, version, name, description, spec, ...extr
   }
   checkBody(spec.body);
   const note = credentials.size ? " · " + [...credentials].join(", ") : "";
-  return { entityType: "TTSService", name, description: description + note, endpoint: spec.endpoint };
+  if (iconData !== undefined && imageSource?.kind !== "local") throw new Error("Unexpected TTS iconData");
+  if (imageSource !== undefined) validateTTSImageSource(imageSource);
+  return { entityType: "TTSService", name, description: description + note, endpoint: spec.endpoint, imageSource };
 }
 
 /**
