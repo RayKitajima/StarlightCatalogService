@@ -181,6 +181,9 @@ function parseJsonFile(filePath) {
     const content = fs.readFileSync(filePath, "utf-8");
     return JSON.parse(content);
   } catch (e) {
+    if (getTopLevelFolder(path.relative(SOURCE_DIR, filePath)).toLowerCase() === "ttsservices") {
+      throw new Error("Invalid TTS JSON");
+    }
     console.warn("Failed to parse JSON:", filePath, e);
     return null;
   }
@@ -400,6 +403,7 @@ function recurseAndBuildAllIndexes(sourceDir, targetDir, webRelativePath = "") {
             "feeds",
             "soundsets",
             "generativeais",
+            "ttsservices",
             "pagecontents",
             "apicontents",
             "broadcasts",
@@ -541,6 +545,33 @@ function processProgramPackageZip(sourceZipPath, parentTargetDir, rawRelativePat
  * The steps are similar to processProgramPackageZip but without building an aggregated blob.
  */
 function processEntityPackageZip(sourceZipPath, parentTargetDir, rawRelativePath) {
+  // TTS v1 is self-contained. Publish only the exported definition.
+  if (getTopLevelFolder(rawRelativePath).toLowerCase() === "ttsservices") {
+    const zip = new AdmZip(sourceZipPath);
+    const entry = zip.getEntry("entity.json");
+    if (!entry || entry.header.size > 1024 * 1024) {
+      throw new Error(`Missing or oversized TTS entity.json in ${sourceZipPath}`);
+    }
+    const data = entry.getData();
+    let definition;
+    try {
+      definition = JSON.parse(data);
+    } catch {
+      throw new Error("Invalid TTS JSON");
+    }
+    const digest = parseTTSServiceDigest(definition);
+    const slug = sanitizeForFilesystem(digest.name);
+    const dest = path.join(parentTargetDir, slug);
+    fs.mkdirSync(dest);
+    fs.writeFileSync(path.join(dest, "entity.json"), data);
+    return {
+      name: digest.name,
+      path: path.posix.join(path.posix.dirname(rawRelativePath), slug),
+      isDirectory: false,
+      digest,
+    };
+  }
+
   // ---------- 1) unzip -------------------------------------------------------
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pkg-"));
   const zip = new AdmZip(sourceZipPath);
@@ -1304,6 +1335,8 @@ function buildDigest(rootJson, topFolderName) {
       return parseSoundSetDigest(m);
     case "generativeais":
       return parseGenerativeAiDigest(m);
+    case "ttsservices":
+      return parseTTSServiceDigest(rootJson);
     case "pagecontents":
       return parsePageContentDigest(m);
     case "apicontents":
@@ -1373,6 +1406,49 @@ function parseSoundSetDigest(m) {
     type: m.type || "userdefined",
     lastModified: toUnixEpochSeconds(m.lastModified),
   };
+}
+
+// TTS exports have no persistent service ID. Name and description live outside spec.
+function parseTTSServiceDigest({ kind, version, name, description, spec, ...extra }) {
+  if (kind !== "tts" || version !== 1 || Object.keys(extra).length ||
+      typeof name !== "string" || !name.trim() || /[\\/]/.test(name) ||
+      name === "." || name === ".." || typeof description !== "string" ||
+      !spec?.body || !spec.response?.kind || !spec.response.format) {
+    throw new Error("Invalid TTS v1 definition");
+  }
+  if (typeof spec.endpoint !== "string" || !URL.canParse(spec.endpoint)) {
+    throw new Error("Invalid speech service endpoint");
+  }
+  const url = new URL(spec.endpoint);
+  if (url.username || url.password || url.search || url.hash ||
+      !((url.protocol === "https:" && spec.method === "POST") ||
+        (url.protocol === "wss:" && spec.method === "WEBSOCKET"))) {
+    throw new Error("Invalid speech service endpoint");
+  }
+  const credentials = new Set();
+  function requirePlaceholder(value) {
+    const match = typeof value === "string" && /^<credentials:([A-Za-z0-9_]+)>$/.exec(value);
+    if (!match) throw new Error("Use credential placeholders in speech service requests");
+    credentials.add(match[1]);
+  }
+  for (const [key, value] of Object.entries(spec.headers || {})) {
+    if (/^content-type$/i.test(key) && value === "application/json") continue;
+    if (/^accept$/i.test(key) && ["application/json", "audio/mpeg", "audio/wav", "application/octet-stream"].includes(value)) continue;
+    if (/-version$/i.test(key) && /^[A-Za-z0-9._-]{1,64}$/.test(value)) continue;
+    requirePlaceholder(typeof value === "string" && value.replace(/^Bearer /, ""));
+  }
+  function checkBody(body) {
+    if (!body || typeof body !== "object") return;
+    for (const [key, value] of Object.entries(body)) {
+      if (/(apikey|token|password|secret|authorization|accesskey)$/i.test(key.replace(/[^a-z]/gi, ""))) {
+        requirePlaceholder(value);
+      }
+      checkBody(value);
+    }
+  }
+  checkBody(spec.body);
+  const note = credentials.size ? " · " + [...credentials].join(", ") : "";
+  return { entityType: "TTSService", name, description: description + note, endpoint: spec.endpoint };
 }
 
 /**

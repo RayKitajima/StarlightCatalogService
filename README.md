@@ -336,6 +336,19 @@ Radio Starlight’s catalog browser will list these items as "Featured" in the a
 
    * Once satisfied, you can deploy the `targetDir` (e.g. `docs/`) to any static hosting service (like GitHub Pages, Netlify, etc.).
 
+## Speech Services
+
+Place each exported TTS v1 definition in `TTSServices/Featured/<name>.zip`
+as a single root file named `entity.json`. Keep the provider's model and
+voice IDs, and use credential placeholders such as `<credentials:OpenAIApiKey>`.
+Review the full request for private values before publishing. Local service
+IDs and trust decisions belong on the importing device.
+
+The generator reads the name and description from the definition and the
+endpoint from `spec`. Each item in `TTSServices/Featured/index.json` points
+to a directory relative to the catalog root. Append `/entity.json` to load it.
+Run `node --test tts-catalog.test.js` to check generation in a temporary directory.
+
 ---
 
 **Enjoy building your Radio Starlight Catalog!** For questions or suggestions, feel free to open an issue or fork this project.
